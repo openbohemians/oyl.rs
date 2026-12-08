@@ -39,7 +39,7 @@ extern "C" {
 /* ── Version ─────────────────────────────────────────────── */
 
 #define OYL_VERSION_MAJOR 1
-#define OYL_VERSION_MINOR 4
+#define OYL_VERSION_MINOR 5
 #define OYL_VERSION_PATCH 0
 
 /* ── String view (zero-copy reference into source) ───────── */
@@ -434,7 +434,13 @@ OYL_API const oyl_schema *oyl_schema_yaml11(void);
  *  an int beyond 64 bits as a float, timestamps. An explicit !!float
  *  reads its scalar as if untagged and takes an int as a float, as
  *  go-yaml v2 does (!!float 017 is 15). Like go-yaml v2 it gives << no
- *  merge tag; merge keys are the parser's option (oyl_parser_set_merge). */
+ *  merge tag; merge keys are the parser's option (oyl_parser_set_merge).
+ *  Keys are what go-yaml v2 hands a program: a timestamp, or a scalar of a
+ *  tag it doesn't resolve (not str, bool, int, float, null or timestamp),
+ *  is the string of its text, and a !!binary one the string of the bytes
+ *  it decodes to. So 2001-01-01 and "2001-01-01" are one key, as are !foo x
+ *  and x, and !!binary eA== and x. A !!binary that isn't base64, which
+ *  go-yaml v2 refuses, keeps its tag. */
 OYL_API const oyl_schema *oyl_schema_goyaml2(void);
 
 /** The tag YAML gives timestamps. */
@@ -455,6 +461,11 @@ typedef struct oyl_parser oyl_parser;
 /** Create a parser over the given input buffer. The buffer must remain
  *  valid for the parser's lifetime and is not copied. NULL with @p len 0
  *  is empty input.
+ *
+ *  The input is UTF-8. Malformed UTF-8 is an error wherever it is, and so
+ *  is a C1 control but NEL, U+FFFE or U+FFFF outside a quoted scalar. The
+ *  error comes when the parser reaches it, so what is before it is
+ *  delivered, and an earlier error stands.
  *  @return Parser instance, or NULL on allocation failure (or NULL input
  *          with a length). */
 OYL_API oyl_parser *oyl_parser_new(const char *input, size_t len, oyl_arena *a);
@@ -486,7 +497,8 @@ OYL_API void        oyl_parser_set_schema(oyl_parser *p, const oyl_schema *schem
  *  those, also through an alias; anything else is a OYL_ERR_PARSE. Keys
  *  written in the mapping win, then the merges as YAML's merge orders
  *  them (OYL_MERGE_YAML), keys compared by tag and value in the
- *  document's schema (0x1 is 1, "1" isn't). A << whose value contains
+ *  document's schema (0x1 is 1, "1" isn't), or as its trees compare them
+ *  (oyl_node_entries()). A << whose value contains
  *  the mapping is an ordinary key. */
 OYL_API void        oyl_parser_set_merge(oyl_parser *p, bool enable);
 
@@ -585,12 +597,14 @@ OYL_API void              oyl_dialect_version(const oyl_dialect *d, int *major, 
 /** YAML 1.2: the Core schema, YAML 1.2's syntax, YAML's merge. */
 OYL_API const oyl_dialect *oyl_dialect_yaml12(void);
 /** YAML 1.1 with PyYAML's types (oyl_schema_yaml11) and YAML's merge: a
- *  document PyYAML reads gets the same values. The exceptions: ints
+ *  document PyYAML reads gets the same values, and keys are equal as
+ *  Python's == has them: 1, 1.0 and true are one key, and so are two
+ *  timestamps of one instant written otherwise. The exceptions: ints
  *  beyond 64 bits are text, as is a base 60 !!int with a part beyond 64
- *  bits even where later parts cancel it out; keys are equal as YAML has
- *  them, by tag and value, where Python's == also makes 1, 1.0 and true
- *  one key, and two timestamps of one instant written otherwise one key;
- *  and a base 60 float of more than 14 parts may differ in its last bits.
+ *  bits even where later parts cancel it out, and as keys they compare by
+ *  that text (Python's == makes 0x10000000000000000 and
+ *  18446744073709551616 one key); and a base 60 float of more than 14
+ *  parts may differ in its last bits.
  *  The syntax is YAML 1.2's, with two of libyaml's leniencies: a block
  *  scalar ending the input gets no final line feed, and a quoted scalar's
  *  or flow collection's later lines needn't be indented past the block it
@@ -833,7 +847,8 @@ OYL_API uint32_t oyl_node_target(const oyl_tree *t, uint32_t i);
  *  OYL_NO_NODE. @p key is the string key; when the mapping has none, the
  *  key a scalar written as @p key is, so "80" finds 80. Keys are equal
  *  when their tags and values are, as YAML compares them: 0x50 and 80
- *  are one key, 80 and "80" two. A key written twice gives its last
+ *  are one key, 80 and "80" two (but see oyl_node_entries() for go-yaml
+ *  v2's and PyYAML's). A key written twice gives its last
  *  value; << merges apply in the order of the document's dialect. A <<
  *  whose value can't be merged (not a mapping, an alias to one, or a
  *  sequence of those, which YAML's merge also takes through an alias) is
@@ -858,7 +873,11 @@ enum {
  *  merges applied and each key once, in the order keys first appear. The
  *  array is allocated in @p a. Scalar keys are equal when their tags and
  *  values are (YAML 1.2.2 §3.2.1.3), so 1 and "1" are two keys and 0x1
- *  and 1 one; collection keys are all kept. Returns OYL_ERR_PARSE under
+ *  and 1 one (with oyl_schema_goyaml2(), keys are what go-yaml v2 hands a
+ *  program: !foo x and x are one; with oyl_schema_yaml11(), as PyYAML's
+ *  Python compares them: true, 1 and 1.0 are one, and a timestamp is its
+ *  instant); an int beyond 64 bits compares by its text. Collection keys
+ *  are all kept. Returns OYL_ERR_PARSE under
  *  OYL_ENTRIES_STRICT for a repeated key, the error YAML makes it, with
  *  @p *n the first key written again; OYL_ERR_LIMIT if @p map merges and
  *  the document's merges were too costly to work out; OYL_ERR_MEMORY;
@@ -876,6 +895,9 @@ typedef enum {
     OYL_FIX_CHOMP,       /**< a block scalar ending the input without a line break */
     OYL_FIX_MERGE,       /**< a key go-yaml v2's merge overrides, commented out */
     OYL_FIX_INDENT,      /**< a quoted scalar's or flow collection's line, indented */
+    OYL_FIX_BREAK,       /**< NEL, LS or PS: a line break to PyYAML and go-yaml v2 (libyaml),
+                              a character to YAML 1.2; reported, and a scalar holding
+                              one left */
 } oyl_fix_kind;
 
 /** One change, or one difference left as it was. */
@@ -912,13 +934,22 @@ enum {
  *  A scalar is rewritten in a spelling every reader reads alike: true,
  *  !!int 0o755 for 0755, "on", 1.0e+3, !!timestamp 2001-12-14. %YAML 1.1
  *  is removed, \' in double quotes loses its backslash, a block scalar
- *  ending the input without a line break gets the strip indicator, a
+ *  ending the input without a line break gets the strip indicator (or,
+ *  where YAML 1.2's reading is kept and its tag takes a line feed, a line
+ *  break), a
  *  quoted scalar's or flow collection's line not indented past its block
  *  is indented, and a key go-yaml v2's merge overrides is commented out.
- *  Each is in @p fixes, with what can't be fixed (as two keys made equal),
- *  left as it was. The output is then read in every reader and YAML 1.2:
- *  if any scalar reads otherwise than decided, OYL_ERR_PARSE, never a
- *  file that reads otherwise.
+ *  Each is in @p fixes, with what can't be fixed left as it was: a rewrite
+ *  never changes how many keys a mapping has to a reader of the source.
+ *  What libyaml's scanner reads otherwise than YAML 1.2 is reported, not
+ *  modelled: NEL, LS and PS (OYL_FIX_BREAK), and in flow a '?' or ':'
+ *  starting plain text, or to go-yaml v2 a ':' after it before a non-blank.
+ *  An int beyond 64 bits is compared by its value. The
+ *  output is then read in every reader and YAML 1.2: if any scalar reads
+ *  otherwise than decided, or a mapping has another number of keys,
+ *  OYL_ERR_PARSE, never a file that reads otherwise. Merges too costly to
+ *  check, past a bound that grows with the document as a tree's does
+ *  (oyl_node_entries()), are OYL_ERR_LIMIT.
  *
  *  @p out and @p fixes are in the parser's arena. Errors are reported as
  *  parse errors (oyl_parser_error(), oyl_parser_error_mark()); the
@@ -1006,7 +1037,7 @@ OYL_API oyl_status   oyl_emit_document_end(oyl_emitter *e, bool implicit);
  *  but tab and line feed, DEL, the C1 controls, U+FEFF, U+FFFE, U+FFFF),
  *  and NEL, U+2028 and U+2029, which YAML 1.1 reads as line breaks, are
  *  written escaped, in double quotes. The emitter doesn't decode UTF-8:
- *  invalid UTF-8 is written as it is. */
+ *  invalid UTF-8 is written as it is, and readers refuse it, Oyl's too. */
 OYL_API oyl_status   oyl_emit_scalar(oyl_emitter *e, oyl_str value,
                                      oyl_scalar_style style,
                                      oyl_str anchor, oyl_str tag);
@@ -1033,10 +1064,21 @@ OYL_API oyl_status   oyl_emit_sequence_end(oyl_emitter *e);
  *  events tag every node, and the tree keeps only the tags written. */
 OYL_API oyl_status   oyl_emit_tree(oyl_emitter *e, const oyl_tree *t);
 
-/** The emitter's output so far, copied into the emitter's arena and valid
- *  until that is freed. Its data is NULL only when the copy can't be
- *  allocated (or for a NULL emitter). */
+/** The emitter's output so far (since the last oyl_emitter_take()),
+ *  copied into the emitter's arena and valid until that is freed. Its
+ *  data is NULL only when the copy can't be allocated (or for a NULL
+ *  emitter). */
 OYL_API oyl_str      oyl_emitter_output(oyl_emitter *e);
+
+/** Take the output so far, between documents, to write it out while the
+ *  emitter goes on: a stream written so is held one document at a time.
+ *  @p out is set to the output since the last take (empty, or ending with
+ *  a line break), valid until the next call on the emitter, which then
+ *  writes into its buffer from the start. Taking changes nothing the
+ *  emitter writes: the pieces joined are its output without them. Inside
+ *  a document it is OYL_ERR_EMIT, and the emitter goes on; a failed
+ *  emitter returns its error. @p out is empty on any error. */
+OYL_API oyl_status   oyl_emitter_take(oyl_emitter *e, oyl_str *out);
 
 /** Free the emitter (does not free the arena). */
 OYL_API void         oyl_emitter_free(oyl_emitter *e);

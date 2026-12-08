@@ -328,6 +328,7 @@ pub const OYL_FIX_ESCAPE: oyl_fix_kind = 3;
 pub const OYL_FIX_CHOMP: oyl_fix_kind = 4;
 pub const OYL_FIX_MERGE: oyl_fix_kind = 5;
 pub const OYL_FIX_INDENT: oyl_fix_kind = 6;
+pub const OYL_FIX_BREAK: oyl_fix_kind = 7;
 
 /// One change, or one difference left as it was.
 #[repr(C)]
@@ -482,6 +483,7 @@ extern "C" {
     pub fn oyl_emit_yaml_directive(e: *mut oyl_emitter, major: c_int, minor: c_int) -> oyl_status;
     pub fn oyl_emit_tag_directive(e: *mut oyl_emitter, handle: oyl_str, prefix: oyl_str) -> oyl_status;
     pub fn oyl_emitter_output(e: *mut oyl_emitter) -> oyl_str;
+    pub fn oyl_emitter_take(e: *mut oyl_emitter, out: *mut oyl_str) -> oyl_status;
     pub fn oyl_emitter_free(e: *mut oyl_emitter);
 
     pub fn oyl_status_str(s: oyl_status) -> *const c_char;

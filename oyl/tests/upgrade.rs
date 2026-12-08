@@ -38,3 +38,15 @@ fn unreadable_input_is_an_error() {
     let err = oyl::upgrade("a: [1\n", &Upgrade::from(Dialect::yaml11())).unwrap_err();
     assert!(err.mark().is_some());
 }
+
+#[test]
+fn line_break_characters_reported() {
+    // NEL is a line break to PyYAML and a character to YAML 1.2: no
+    // spelling reads alike in both, so it's reported and the file left
+    let input = "a: \"m\u{85}n\"\n";
+    let (text, fixes) = oyl::upgrade(input, &Upgrade::from(Dialect::yaml11())).unwrap();
+    assert_eq!(text, input);
+    assert_eq!(fixes.len(), 1);
+    assert_eq!(fixes[0].kind, FixKind::Break);
+    assert!(!fixes[0].fixed);
+}

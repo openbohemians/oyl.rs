@@ -176,6 +176,7 @@ struct oyl_parser {
     state_frame *frames;
     int          frame_len;
     int          frame_cap;
+    int          pairs_open;    /* flow pairs ([a: b]) open: mappings with no frame */
     int          out_len;       /* events in out_buf, at the end */
     int          out_cursor;
     oyl_event    saved_node;    /* saved scalar/alias for : lookahead */
@@ -203,6 +204,9 @@ struct oyl_parser {
     /* the hash tables' secret key, once one needs it (oyl_internal.h) */
     oyl_hash_key hash_key;
     bool         hash_keyed;
+
+    /* its trees' timestamp keys compare by their text (oyl_internal.h) */
+    bool         ts_text_keys;
 
     /* flow-as-key lookahead cache (see flow_is_block_key) */
     bool    fk_valid;
@@ -1022,6 +1026,14 @@ static oyl_status parse_block_map_value(oyl_parser *p, ptrdiff_t map_indent) {
     return parse_block_node(p);
 }
 
+/* Is the current token an implicit key's ':'? It must be on the line where
+ * the key ends: a ':' starting a later line belongs to an explicit "?"
+ * entry or an enclosing mapping. */
+static inline bool key_colon_follows(oyl_parser *p, size_t key_end_line) {
+    return tok_type(p) == OYL_TOK_BLOCK_MAP_VALUE && !in_flow(p) &&
+           p->current.start.line == key_end_line;
+}
+
 /* ── Parse block mapping ─────────────────────────────────── */
 
 static oyl_status parse_block_mapping(oyl_parser *p, ptrdiff_t map_indent) {
@@ -1188,7 +1200,9 @@ static oyl_status parse_block_mapping(oyl_parser *p, ptrdiff_t map_indent) {
             st = peek_token(p);
             if (st != OYL_OK) return st;
 
-            if (tok_type(p) == OYL_TOK_BLOCK_MAP_VALUE) {
+            /* its ':' on the line where it ends, as a scalar's ("{}\n: c"
+             * is an error) */
+            if (key_colon_follows(p, p->events[p->evt_len - 1].end.line)) {
                 st = parse_block_map_value(p, map_indent);
                 if (st != OYL_OK) return st;
                 continue;
@@ -1242,14 +1256,6 @@ static oyl_status parse_block_sequence(oyl_parser *p, ptrdiff_t seq_indent) {
     }
 
     return OYL_OK;
-}
-
-/* Is the current token an implicit key's ':'? It must be on the line where
- * the key ends: a ':' starting a later line belongs to an explicit "?"
- * entry or an enclosing mapping. */
-static inline bool key_colon_follows(oyl_parser *p, size_t key_end_line) {
-    return tok_type(p) == OYL_TOK_BLOCK_MAP_VALUE && !in_flow(p) &&
-           p->current.start.line == key_end_line;
 }
 
 /* ── Parse block node (may be scalar, collection, alias, flow) ── */
@@ -1331,14 +1337,16 @@ static oyl_status parse_block_node(oyl_parser *p) {
         tt = tok_type(p);
         col = tok_col(p);
 
-        /* the inner props start a nested key only if what follows is
+        /* the inner props start a nested key only if it is on their line,
          * indented past the enclosing block; otherwise both sets are this
-         * node's, an error when they conflict ("a: !x\n !y\nb: 1"; Oyl
-         * nested b in a until 2026-10-30, found by fuzzing oyl_upgrade) */
+         * node's, an error when they conflict ("a: !x\n !y\nb: 1", where Oyl
+         * nested b in a until 2026-10-30; "!a\n!b\n- c", "!a\n!b\nc: d",
+         * where it gave !b to the first entry or key until 2026-11-05; all
+         * found by fuzzing oyl_upgrade) */
         {
-            ptrdiff_t node_col = p->current.start.line == inner_line ? inner_col : col;
+            bool on_line = p->current.start.line == inner_line;
             const ctx_entry *enc = top_ctx(p);
-            if (node_col <= (enc ? enc->indent : -1) &&
+            if ((!on_line || inner_col <= (enc ? enc->indent : -1)) &&
                 ((inner_has_anchor && p->has_anchor) || (inner_has_tag && p->has_tag)))
                 PARSE_ERROR(p, "a node cannot have two anchors or two tags");
         }
@@ -1395,29 +1403,11 @@ static oyl_status parse_block_node(oyl_parser *p) {
             return OYL_OK;
         }
 
-        if (tt == OYL_TOK_BLOCK_SEQ_ENTRY) {
-            oyl_event evt = evt_simple(OYL_EVT_SEQUENCE_START);
-            evt.start = p->current.start;
-            evt.end = p->current.end;
-            attach_props(p, &evt);
-            enqueue(p, &evt);
-            push_ctx(p, CTX_BLOCK_SEQ, col);
-            /* Restore inner props for the first entry's node */
-            p->pending_anchor = inner_anchor;
-            p->pending_tag = inner_tag;
-            p->has_anchor = inner_has_anchor;
-            p->has_tag = inner_has_tag;
-            st = parse_block_sequence(p, col);
-            if (st != OYL_OK) return st;
-            {
-                oyl_event end_evt = evt_simple(OYL_EVT_SEQUENCE_END);
-                end_evt.start = p->current.start;
-                end_evt.end = p->current.start;
-                enqueue(p, &end_evt);
-            }
-            pop_ctx(p);
-            return OYL_OK;
-        }
+        /* A '-' comes after the inner props, so they can't be its entry's
+         * (Oyl gave them to it until 2026-11-05, found by fuzzing oyl_upgrade).
+         * Above its line they conflict, which is an error above; on it: */
+        if (tt == OYL_TOK_BLOCK_SEQ_ENTRY)
+            PARSE_ERROR(p, "block sequence cannot start on the same line as its properties");
 
         /* Empty key with its own props ("!!map\n!!null : v"): outer props
          * go on the mapping, inner props on the empty key */
@@ -2175,7 +2165,8 @@ static oyl_status parse_document(oyl_parser *p) {
     }
 
     if (tok_type(p) == OYL_TOK_DOC_START) {
-        /* explicit doc start */
+        /* explicit doc start: the open document ends here, on its own, so
+         * that the eager parser delivers it though the next one fails */
         if (p->doc_open) {
             unroll_all(p, p->current.start);
             oyl_event evt = evt_simple(OYL_EVT_DOC_END);
@@ -2184,6 +2175,7 @@ static oyl_status parse_document(oyl_parser *p) {
             evt.end = p->current.start;
             enqueue(p, &evt);
             p->doc_open = false;
+            return OYL_OK;
         }
         oyl_mark doc_start = p->current.start;
         oyl_mark doc_end = p->current.end;
@@ -2303,12 +2295,14 @@ static oyl_status parse_stream(oyl_parser *p) {
      * progress (it would emit empty nodes forever) */
     size_t prev_off = p->current.start.offset;
     oyl_token_type prev_type = tok_type(p);
+    bool was_open = p->doc_open;
 
     st = parse_document(p);
     if (st != OYL_OK) return st;
 
+    /* (a --- ending the open document is read again, for the next) */
     if (p->have_token && p->current.start.offset == prev_off &&
-        tok_type(p) == prev_type)
+        tok_type(p) == prev_type && !(was_open && !p->doc_open))
         PARSE_ERROR(p, "unexpected token");
     return p->oom ? OOM_STATUS(p) : OYL_OK;
 }
@@ -2490,7 +2484,7 @@ static oyl_status event_key(const oyl_parser *p, const oyl_event *evt, oyl_key *
     oyl_value v;
     oyl_status st = oyl_schema_value_of(s, evt->value, evt->scalar_style, evt->tag, &v);
     if (st == OYL_ERR_MEMORY) return st;
-    oyl_key_make(k, oyl_key_tag(s, tag, evt->value), evt->value, st, &v);
+    oyl_key_of(k, s, tag, evt->value, st, &v);
     return OYL_OK;
 }
 
@@ -3333,17 +3327,28 @@ static bool fk_scan(oyl_parser *p, size_t offset) {
             break;
         case '<':
             /* A verbatim tag ("!<tag:a,b>") may contain [ ] { } , # and
-             * quotes, so it is skipped whole, to its '>'. It starts a token
-             * only after a blank or an entry start; elsewhere "!<" is text. */
-            if (i >= 1 && input[i - 1] == '!' &&
-                (i == 1 || input[i - 2] == ' ' || input[i - 2] == '\t' ||
-                 input[i - 2] == '[' || input[i - 2] == '{' || input[i - 2] == ',')) {
-                size_t k = i + 1;
-                while (k < len && input[k] != '>' && input[k] != ' ' &&
-                       input[k] != '\t' && input[k] != '\n' && input[k] != '\r')
-                    k++;
-                if (k == len || input[k] != '>') goto ambiguous;
-                fk_seek(&cur, k + 1);
+             * quotes, so it is skipped whole, to its '>'. Its '!' starts a
+             * token where a quote would open a quoted scalar (fk_quote_kind,
+             * so "[a]:!<x>" too); inside a word "!<" is text, and after a
+             * blank that follows text it may be text as well: in "[a !<]"
+             * it is the end of the plain scalar "a !<". The '!' is past the
+             * scan's opening bracket, so i >= 2. */
+            if (input[i - 1] == '!') {
+                switch (fk_quote_kind(input, i - 1, qend)) {
+                case 1: {
+                    size_t k = i + 1;
+                    while (k < len && input[k] != '>' && input[k] != ' ' &&
+                           input[k] != '\t' && input[k] != '\n' && input[k] != '\r')
+                        k++;
+                    if (k == len || input[k] != '>') goto ambiguous;
+                    fk_seek(&cur, k + 1);
+                    break;
+                }
+                case -1:
+                    goto ambiguous;
+                default:
+                    break;
+                }
             }
             break;
         case '#':
@@ -3471,7 +3476,7 @@ NOINLINE bool inc_flow_fast(oyl_parser *p, bool keyless, parser_state node_retur
         return false;
     }
     if (p->max_events > 0 && p->events_delivered + p->out_len + n > p->max_events) return false;
-    if (p->max_depth > 0 && p->frame_len + ff.depth > p->max_depth) return false;
+    if (p->max_depth > 0 && p->frame_len + p->pairs_open + ff.depth > p->max_depth) return false;
     p->out_len += n;
     oyl_scan_flow_commit(p->scanner, &ff);
     consume_token(p);
@@ -3591,6 +3596,18 @@ static inline void fill_scalar(oyl_event *e, const oyl_token *t) {
     e->end = t->end;
 }
 
+/* A flow pair's mapping ([a: b], [? a]) has no frame of its own, but nests
+ * all the same: the depth limit counts it, as the eager parser does. False,
+ * the limit hit, before its start is queued. */
+static inline bool inc_open_pair(oyl_parser *p) {
+    if (p->max_depth > 0 && p->frame_len + p->pairs_open >= p->max_depth) {
+        hit_limit(p, "nesting depth limit exceeded");
+        return false;
+    }
+    p->pairs_open++;
+    return true;
+}
+
 static inline void inc_push_frame(oyl_parser *p, ctx_type type, ptrdiff_t indent,
                                    parser_state return_state) {
     if ((type == CTX_BLOCK_MAP || type == CTX_BLOCK_SEQ) && p->doc_start_line &&
@@ -3598,7 +3615,7 @@ static inline void inc_push_frame(oyl_parser *p, ctx_type type, ptrdiff_t indent
         stop_with(p, OYL_ERR_PARSE, "block collection cannot start on the '---' line");
         return;
     }
-    if (p->max_depth > 0 && p->frame_len >= p->max_depth) {
+    if (p->max_depth > 0 && p->frame_len + p->pairs_open >= p->max_depth) {
         /* the collection's start event (and, for a block mapping, its
          * first key) was just queued: withhold them, so no delivered event
          * nests deeper than the limit */
@@ -3979,6 +3996,7 @@ static oyl_status parser_step_flow(oyl_parser *p) {
             key->end = p->current.start;
             attach_props(p, key);
 
+            if (!inc_open_pair(p)) return OOM_STATUS(p);
             inc_emit_ev(p, OYL_EVT_MAPPING_START, key->start, key->start, false, true);
             inc_emit(p, key);
 
@@ -4059,6 +4077,7 @@ static oyl_status parser_step_flow(oyl_parser *p) {
 
     case ST_FLOW_SEQ_ENTRY_KEY: {
         /* Implicit pair detected: emit MAPPING_START + saved key */
+        if (!inc_open_pair(p)) return OOM_STATUS(p);
         inc_emit_ev(p, OYL_EVT_MAPPING_START, p->saved_node.start, p->saved_node.start, false, true);
         inc_emit(p, &p->saved_node);
         p->have_saved_node = false;
@@ -4082,12 +4101,14 @@ static oyl_status parser_step_flow(oyl_parser *p) {
     case ST_FLOW_SEQ_IMPLICIT_END: {
         peek_token(p);
         inc_emit_at(p, OYL_EVT_MAPPING_END, p->current.start, p->current.start);
+        p->pairs_open--;
         p->state = ST_FLOW_SEQ_SEP;
         return OYL_OK;
     }
 
     case ST_FLOW_SEQ_EXPLICIT_KEY: {
         /* ? key : value pair in flow sequence */
+        if (!inc_open_pair(p)) return OOM_STATUS(p);
         inc_emit_ev(p, OYL_EVT_MAPPING_START, p->current.start, p->current.end, false, true);
 
         consume_token(p); /* consume ? */
@@ -4133,6 +4154,7 @@ static oyl_status parser_step_flow(oyl_parser *p) {
     case ST_FLOW_SEQ_EXPLICIT_END: {
         peek_token(p);
         inc_emit_at(p, OYL_EVT_MAPPING_END, p->current.start, p->current.start);
+        p->pairs_open--;
         p->state = ST_FLOW_SEQ_SEP;
         return OYL_OK;
     }
@@ -5332,6 +5354,11 @@ void oyl_parser_set_max_depth(oyl_parser *p, int max) {
     if (p) p->max_depth = max;
 }
 
+void oyl_parser_copy_limits(oyl_parser *to, const oyl_parser *from) {
+    to->max_events = from->max_events;
+    to->max_depth = from->max_depth;
+}
+
 void oyl_parser_fail(oyl_parser *p, oyl_status status, oyl_mark mark, const char *msg) {
     if (p->failed) return;   /* the first error stands */
     snprintf(p->error_msg, sizeof(p->error_msg), "%s", msg);
@@ -5355,6 +5382,9 @@ const char *oyl_parser_input(const oyl_parser *p, size_t *len) {
 }
 int oyl_parser_depth_limit(const oyl_parser *p) { return p->max_depth > 0 ? p->max_depth : 0; }
 const oyl_schema *oyl_parser_schema(const oyl_parser *p) { return p->res_schema; }
+void oyl_parser_set_ts_text_keys(oyl_parser *p, bool on) { p->ts_text_keys = on; }
+bool oyl_parser_ts_text_keys(const oyl_parser *p) { return p->ts_text_keys; }
+
 const oyl_hash_key *oyl_parser_hash_key(oyl_parser *p) {
     if (!p->hash_keyed) {
         oyl_hash_key_new(&p->hash_key);

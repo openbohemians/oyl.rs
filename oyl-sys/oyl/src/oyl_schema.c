@@ -16,6 +16,7 @@
 #include "oyl_internal.h"
 #include <errno.h>
 #include <locale.h>
+#include <stdio.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -149,11 +150,12 @@ static bool parse_int60(const char *s, size_t len, unsigned flags, oyl_value *ou
     return int_result(v, sign, neg, big, flags, s, len, out);
 }
 
-static bool parse_int(const char *s, size_t len, unsigned flags, oyl_value *out) {
+/* An int's sign and base, as `flags` allow (not base 60): the cursor at
+ * its first digit, or false */
+static bool int_start(const char *s, size_t len, unsigned flags, cursor *cp, bool *signp, bool *negp,
+                      int *basep) {
     bool digit_underscores = (flags & OYL_INT_DIGIT_UNDERSCORE) != 0;
     bool underscores = (flags & OYL_INT_UNDERSCORE) != 0 || digit_underscores;
-    if (len == 0 || (underscores && s[0] == '_')) return false;
-    if ((flags & OYL_INT_BASE60) && memchr(s, ':', len)) return parse_int60(s, len, flags, out);
     /* YAML 1.1: no underscore right after the sign */
     if (digit_underscores && len > 1 && (s[0] == '+' || s[0] == '-') && s[1] == '_') return false;
     cursor c = { s, len, 0, underscores };
@@ -198,6 +200,21 @@ static bool parse_int(const char *s, size_t len, unsigned flags, oyl_value *out)
             base = 8;   /* 017; a lone 0 stays decimal */
         }
     }
+    *cp = c;
+    *signp = sign;
+    *negp = neg;
+    *basep = base;
+    return true;
+}
+
+static bool parse_int(const char *s, size_t len, unsigned flags, oyl_value *out) {
+    bool underscores = (flags & (OYL_INT_UNDERSCORE | OYL_INT_DIGIT_UNDERSCORE)) != 0;
+    if (len == 0 || (underscores && s[0] == '_')) return false;
+    if ((flags & OYL_INT_BASE60) && memchr(s, ':', len)) return parse_int60(s, len, flags, out);
+    cursor c;
+    bool sign, neg;
+    int base, ch;
+    if (!int_start(s, len, flags, &c, &sign, &neg, &base)) return false;
 
     /* resolving needs only the syntax, unless the range decides */
     if (!out && !(flags & OYL_INT_RANGE)) {
@@ -745,18 +762,25 @@ static int py_peek(const char *s, size_t end, size_t *i) {
     return *i < end ? ascii_lower((unsigned char)s[*i]) : -1;
 }
 
-/* Python's int(text[i, end), base), into a signed magnitude; *big if it's
- * past 64 bits. A prefix matching the base (0b, 0o, 0x) is allowed. */
-static bool py_int(const char *s, size_t i, size_t end, int base, uint64_t *mag, bool *neg, bool *big) {
-    py_trim(s, &i, &end);
-    int c = py_peek(s, end, &i);
+/* Python's int(text[*i, *end), base) up to its digits: the blanks around,
+ * the sign and a prefix matching the base (0b, 0o, 0x) left out */
+static void py_digits(const char *s, size_t *i, size_t *end, int base, bool *neg) {
+    py_trim(s, i, end);
+    int c = py_peek(s, *end, i);
     *neg = false;
-    if (c == '+' || c == '-') { *neg = c == '-'; i++; c = py_peek(s, end, &i); }
+    if (c == '+' || c == '-') { *neg = c == '-'; (*i)++; c = py_peek(s, *end, i); }
     if (c == '0' && base != 10) {
-        size_t j = i + 1;
-        int x = py_peek(s, end, &j);
-        if ((base == 2 && x == 'b') || (base == 8 && x == 'o') || (base == 16 && x == 'x')) i = j + 1;
+        size_t j = *i + 1;
+        int x = py_peek(s, *end, &j);
+        if ((base == 2 && x == 'b') || (base == 8 && x == 'o') || (base == 16 && x == 'x')) *i = j + 1;
     }
+}
+
+/* Python's int(text[i, end), base), into a signed magnitude; *big if it's
+ * past 64 bits */
+static bool py_int(const char *s, size_t i, size_t end, int base, uint64_t *mag, bool *neg, bool *big) {
+    py_digits(s, &i, &end, base, neg);
+    int c;
     *mag = 0;
     *big = false;
     bool any = false;
@@ -873,6 +897,183 @@ static bool py_construct_int(const char *s, size_t len, oyl_value *out) {
     return true;
 }
 
+/* ── Ints beyond 64 bits, by their value ────────────────── */
+
+/* A base 60 int is converted to decimal up to this many bytes */
+#define BIG60_MAX 1024
+
+/* The canonical form of an int beyond 64 bits: its sign, then 'd' and
+ * decimal digits or 'x' and hex digits, without leading zeros. Here from
+ * the digits s[i, end) of base 2, 8, 10 or 16, as read already, skipping
+ * underscores: linear, as no base changes but between powers of 2 */
+static oyl_str big_canon(const char *s, size_t i, size_t end, int base, bool neg, oyl_arena *a, bool *oom) {
+    size_t n = 0;
+    for (size_t k = i; k < end; k++) n += s[k] != '_';
+    char *out = oyl_arena_alloc(a, n + 3, 1);
+    if (!out) {
+        *oom = true;
+        return (oyl_str){ NULL, 0 };
+    }
+    out[0] = neg ? '-' : '+';
+    out[1] = base == 10 ? 'd' : 'x';
+    size_t len = 2;
+    if (base == 10 || base == 16) {
+        for (size_t k = i; k < end; k++)
+            if (s[k] != '_' && (len > 2 || s[k] != '0')) out[len++] = (char)ascii_lower((unsigned char)s[k]);
+    } else {
+        /* from the right, a hex digit for each 4 bits, written backwards */
+        int bits = base == 2 ? 1 : 3, have = 0;
+        size_t at = 2 + (n * (size_t)bits + 3) / 4;
+        unsigned acc = 0;
+        for (size_t k = end; k > i; k--) {
+            if (s[k - 1] == '_') continue;
+            acc |= (unsigned)(s[k - 1] - '0') << have;
+            for (have += bits; have >= 4; have -= 4, acc >>= 4) out[--at] = "0123456789abcdef"[acc & 15];
+        }
+        if (have) out[--at] = "0123456789abcdef"[acc & 15];
+        size_t from = 2, to = 2 + (n * (size_t)bits + 3) / 4;
+        while (from < to && out[from] == '0') from++;
+        memmove(out + 2, out + from, to - from);
+        len = 2 + (to - from);
+    }
+    if (len == 2) out[len++] = '0';
+    return (oyl_str){ out, len };
+}
+
+/* A base 60 int's value, in limbs of 9 decimal digits, the lowest first */
+typedef struct {
+    uint32_t l[BIG60_MAX / 9 + 4];
+    size_t   n;
+} big60;
+
+/* b = b * m + d, m at most 60: false when it doesn't fit */
+static bool big60_mul_add(big60 *b, uint32_t m, uint32_t d) {
+    uint64_t carry = d;
+    for (size_t k = 0; k < b->n; k++) {
+        uint64_t x = (uint64_t)b->l[k] * m + carry;
+        b->l[k] = (uint32_t)(x % 1000000000u);
+        carry = x / 1000000000u;
+    }
+    for (; carry; carry /= 1000000000u) {
+        if (b->n == sizeof b->l / sizeof b->l[0]) return false;
+        b->l[b->n++] = (uint32_t)(carry % 1000000000u);
+    }
+    return true;
+}
+
+static oyl_str big60_text(const big60 *b, bool neg, oyl_arena *a, bool *oom) {
+    char *out = oyl_arena_alloc(a, b->n * 9 + 4, 1);
+    if (!out) {
+        *oom = true;
+        return (oyl_str){ NULL, 0 };
+    }
+    out[0] = neg ? '-' : '+';
+    out[1] = 'd';
+    size_t len = 2;
+    if (!b->n) out[len++] = '0';
+    for (size_t k = b->n; k > 0; k--)
+        len += (size_t)snprintf(out + len, 10, k == b->n ? "%u" : "%09u", (unsigned)b->l[k - 1]);
+    return (oyl_str){ out, len };
+}
+
+/* A decimal part s[i, end) (underscores skipped) into b: b * 10 + each digit */
+static bool big60_digits(big60 *b, const char *s, size_t i, size_t end) {
+    for (; i < end; i++)
+        if (s[i] != '_' && !big60_mul_add(b, 10, (uint32_t)(s[i] - '0'))) return false;
+    return true;
+}
+
+/* An int that parse_int read as beyond 64 bits, canonical; none for a base
+ * 60 one past BIG60_MAX */
+static oyl_str rule_big(const char *s, size_t len, unsigned flags, oyl_arena *a, bool *oom) {
+    oyl_str none = { NULL, 0 };
+    if ((flags & OYL_INT_BASE60) && memchr(s, ':', len)) {
+        if (len > BIG60_MAX) return none;
+        bool neg = s[0] == '-';
+        size_t i = s[0] == '+' || s[0] == '-', end = i;
+        while (end < len && s[end] != ':') end++;
+        big60 b = { .n = 0 };
+        if (!big60_digits(&b, s, i, end)) return none;
+        for (i = end; i < len; i = end) {   /* at a ':' */
+            uint32_t d = 0;
+            for (end = i + 1; end < len && s[end] != ':'; end++) d = d * 10 + (uint32_t)(s[end] - '0');
+            if (!big60_mul_add(&b, 60, d)) return none;
+        }
+        return big60_text(&b, neg, a, oom);
+    }
+    cursor c;
+    bool sign, neg;
+    int base;
+    if (!int_start(s, len, flags, &c, &sign, &neg, &base)) return none;
+    return big_canon(s, c.i, len, base, neg, a, oom);
+}
+
+/* One that PyYAML's !!int constructor read so (py_construct_int); none for
+ * a base 60 one past BIG60_MAX, or with a sign or an int beyond 32 bits
+ * past its first part */
+static oyl_str py_big(const char *s, size_t len, oyl_arena *a, bool *oom) {
+    oyl_str none = { NULL, 0 };
+    size_t i = 0;
+    bool neg = py_sign(s, len, &i) < 0, n;
+    size_t j = i;
+    int c = py_peek(s, len, &j);
+    size_t k = j + 1;
+    int x = py_peek(s, len, &k);
+    int base = c == '0' && x == 'b' && s[k] == 'b' ? 2
+             : c == '0' && x == 'x' && s[k] == 'x' ? 16
+             : c == '0' ? 8
+             : 10;
+    if (base == 10 && memchr(s + i, ':', len - i)) {
+        if (len > BIG60_MAX) return none;
+        big60 b = { .n = 0 };
+        for (size_t start = i, p = i; p <= len; p++) {
+            if (p < len && s[p] != ':') continue;
+            size_t from = start, to = p;
+            py_digits(s, &from, &to, 10, &n);
+            if (n) return none;
+            if (start == i) {
+                if (!big60_digits(&b, s, from, to)) return none;
+            } else {
+                uint64_t m = 0;
+                for (size_t q = from; q < to; q++)
+                    if (s[q] != '_' && (m = m * 10 + (uint64_t)(s[q] - '0')) > UINT32_MAX) return none;
+                if (!big60_mul_add(&b, 60, (uint32_t)m)) return none;
+            }
+            start = p + 1;
+        }
+        return big60_text(&b, neg, a, oom);
+    }
+    size_t end = len;
+    i = base == 2 || base == 16 ? k + 1 : i;
+    py_digits(s, &i, &end, base, &n);
+    return big_canon(s, i, end, base, neg != n, a, oom);
+}
+
+oyl_str oyl_schema_big_int(const oyl_schema *schema, oyl_str text, oyl_scalar_style style, oyl_str tag,
+                           oyl_arena *a, bool *oom) {
+    oyl_str none = { NULL, 0 };
+    if (tag.len == 1 && tag.data[0] == '!' && schema->tagged == OYL_TAGGED_PYYAML) {
+        tag = OYL_STR_NULL;
+        style = OYL_SCALAR_PLAIN;
+    }
+    const oyl_schema_rule *r = NULL;
+    if (!tag.len) {
+        if (style != OYL_SCALAR_PLAIN) return none;
+        int i = match(schema, text, NULL);
+        if (i >= 0) r = &schema->rules[i];
+    } else if (schema->tagged == OYL_TAGGED_PYYAML && str_eq(tag, OYL_TAG_INT)) {
+        return py_big(text.data, text.len, a, oom);
+    } else {
+        for (int i = 0; i < schema->rule_count && !r; i++) {
+            oyl_value v;
+            if (str_eq(schema->rules[i].tag, tag) && rule_parse(&schema->rules[i], text, &v) > 0)
+                r = &schema->rules[i];
+        }
+    }
+    if (!r || r->kind != RULE_INT) return none;
+    return rule_big(text.data, text.len, r->flags, a, oom);
+}
+
 static bool py_construct_float(const char *s, size_t len, oyl_value *out) {
     size_t i = 0;
     int sign = py_sign(s, len, &i);
@@ -904,10 +1105,23 @@ static bool py_construct_float(const char *s, size_t len, oyl_value *out) {
     return true;
 }
 
+/* Days from 0001-01-01 to a date, as Python's date.toordinal() less one */
+static int64_t days_from_civil(int year, int month, int day) {
+    static const int before[] = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
+    int64_t y = year - 1;
+    int64_t days = y * 365 + y / 4 - y / 100 + y / 400 + before[month - 1] + day - 1;
+    bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    return days + (month > 2 && leap);
+}
+
 /* PyYAML's timestamp_regexp, then the date's and time's ranges as
  * Python's datetime checks them: the value is the text, as for an
- * untagged timestamp */
-static bool py_construct_timestamp(const char *s, size_t len) {
+ * untagged timestamp. With `key`, the timestamp as Python compares it:
+ * a date, a naive datetime and an aware one are never equal, and an aware
+ * one is its instant: microseconds from 0001-01-01 (in UTC if aware; the
+ * fraction cut to six digits, as PyYAML cuts it) times 4, plus 0, 1 or 2
+ * for which. */
+static bool py_timestamp(const char *s, size_t len, int64_t *key) {
     if (len && s[len - 1] == '\n') len--;   /* Python's $ allows a final line feed */
     size_t i = 0, m, d;
     int year = 0, month = 0, day = 0;
@@ -921,7 +1135,11 @@ static bool py_construct_timestamp(const char *s, size_t len) {
     if (!digits_at(s, len, &i, 1, 2)) return false;
     for (size_t k = d; k < i; k++) day = day * 10 + (s[k] - '0');
     if (year < 1 || month < 1 || month > 12 || day < 1 || day > days_in(month, year)) return false;
-    if (i == len) return true;
+    int64_t days = days_from_civil(year, month, day);
+    if (i == len) {
+        if (key) *key = days * 86400 * 1000000 * 4;
+        return true;
+    }
     if (s[i] == 'T' || s[i] == 't') i++;
     else if (s[i] == ' ' || s[i] == '\t') while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
     else return false;
@@ -934,11 +1152,25 @@ static bool py_construct_timestamp(const char *s, size_t len) {
     if (!digits_at(s, len, &i, 2, 2)) return false;
     second = (s[i - 2] - '0') * 10 + (s[i - 1] - '0');
     if (hour > 23 || minute > 59 || second > 59) return false;
-    if (i < len && s[i] == '.') { i++; digits_at(s, len, &i, 0, SIZE_MAX); }
-    if (i == len) return true;
+    int64_t micro = 0;
+    if (i < len && s[i] == '.') {
+        size_t f = ++i;
+        digits_at(s, len, &i, 0, SIZE_MAX);
+        for (size_t k = 0; k < 6; k++) micro = micro * 10 + (f + k < i ? s[f + k] - '0' : 0);
+    }
+    int64_t local = ((days * 24 + hour) * 60 + minute) * 60 + second;
+    local = local * 1000000 + micro;
+    if (i == len) {
+        if (key) *key = local * 4 + 1;
+        return true;
+    }
     while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
-    if (i < len && s[i] == 'Z') return i + 1 == len;
+    if (i < len && s[i] == 'Z') {
+        if (key) *key = local * 4 + 2;
+        return i + 1 == len;
+    }
     if (i >= len || (s[i] != '+' && s[i] != '-')) return false;
+    int sign = s[i] == '-' ? -1 : 1;
     size_t zh = ++i;
     if (!digits_at(s, len, &i, 1, 2)) return false;
     int offset = 0;
@@ -949,7 +1181,36 @@ static bool py_construct_timestamp(const char *s, size_t len) {
         if (!digits_at(s, len, &i, 2, 2)) return false;
         offset += (s[i - 2] - '0') * 10 + (s[i - 1] - '0');
     }
-    return i == len && offset < 24 * 60;   /* a zone is less than a day */
+    if (i != len || offset >= 24 * 60) return false;   /* a zone is less than a day */
+    if (key) *key = (local - (int64_t)sign * offset * 60 * 1000000) * 4 + 2;
+    return true;
+}
+
+static bool py_construct_timestamp(const char *s, size_t len) { return py_timestamp(s, len, NULL); }
+
+void oyl_pyyaml_key(oyl_key *k) {
+    oyl_value *v = &k->value;
+    if (oyl_key_tag_eq(k->tag, OYL_TAG_BOOL) || oyl_key_tag_eq(k->tag, OYL_TAG_INT) ||
+        oyl_key_tag_eq(k->tag, OYL_TAG_FLOAT)) {
+        if (v->kind == OYL_VALUE_STR) return;   /* an int beyond 64 bits: by its text */
+        if (v->kind == OYL_VALUE_BOOL) {
+            *v = (oyl_value){ .kind = OYL_VALUE_INT, .as = { .i = v->as.b } };
+        } else if (v->kind == OYL_VALUE_FLOAT) {
+            /* a whole one in range, -0.0 too (0): no floor(), as the
+             * library links without libm; NaN fails every comparison */
+            double f = v->as.f;
+            if (f >= -9223372036854775808.0 && f < 9223372036854775808.0 && (double)(int64_t)f == f)
+                *v = (oyl_value){ .kind = OYL_VALUE_INT, .as = { .i = (int64_t)f } };
+            else if (f >= 9223372036854775808.0 && f < 18446744073709551616.0)
+                *v = (oyl_value){ .kind = OYL_VALUE_UINT, .as = { .u = (uint64_t)f } };
+        }
+        k->tag = OYL_TAG_INT;
+        return;
+    }
+    int64_t x;
+    if (oyl_key_tag_eq(k->tag, OYL_TAG_TIMESTAMP) && v->kind == OYL_VALUE_STR &&
+        py_timestamp(v->as.s.data, v->as.s.len, &x))
+        *v = (oyl_value){ .kind = OYL_VALUE_INT, .as = { .i = x } };
 }
 
 /* An explicitly tagged scalar as PyYAML constructs it: 1 with its value, 0
@@ -1002,6 +1263,116 @@ int oyl_schema_rule_of(const oyl_schema *schema, oyl_str text) {
 oyl_str oyl_schema_nonspecific(const oyl_schema *schema, oyl_str text) {
     return schema->tagged == OYL_TAGGED_PYYAML ? oyl_schema_resolve(schema, text, OYL_SCALAR_PLAIN)
                                                : schema->default_quoted_tag;
+}
+
+/* ── go-yaml v2's keys ───────────────────────────────────── */
+
+/* A base64 digit's value, or -1 (computed, not a table filled on first
+ * use, which threads at once would race on) */
+static int base64_digit(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    return c == '+' ? 62 : c == '/' ? 63 : -1;
+}
+
+static bool base64_break(char c) { return c == '\r' || c == '\n'; }
+
+/* As Go's decodeQuantum: four symbols at a time; = only after two or
+ * three, filling the four, and then nothing but line breaks */
+bool oyl_base64_check(oyl_str in) {
+    int q = 0;   /* the symbols of this four so far */
+    for (size_t i = 0; i < in.len; i++) {
+        char c = in.data[i];
+        if (base64_break(c)) continue;
+        if (c != '=') {
+            if (base64_digit((unsigned char)c) < 0) return false;
+            q = (q + 1) & 3;
+            continue;
+        }
+        if (q < 2) return false;
+        for (int more = 3 - q; more > 0; more--) {   /* the rest of the padding */
+            while (++i < in.len && base64_break(in.data[i])) {}
+            if (i >= in.len || in.data[i] != '=') return false;
+        }
+        while (++i < in.len)
+            if (!base64_break(in.data[i])) return false;
+        return true;
+    }
+    return q == 0;
+}
+
+int oyl_base64_next(oyl_str in, size_t *at, unsigned char out[3]) {
+    int quad[4], q = 0, pad = 0;
+    size_t i = *at;
+    while (q < 4 && i < in.len) {
+        unsigned char c = (unsigned char)in.data[i++];
+        if (base64_break((char)c)) continue;
+        if (c == '=') {
+            pad++;
+            quad[q++] = 0;
+        } else {
+            quad[q++] = base64_digit(c);
+        }
+    }
+    *at = i;
+    if (q < 4) return 0;   /* checked: only line breaks were left */
+    out[0] = (unsigned char)(quad[0] << 2 | quad[1] >> 4);
+    out[1] = (unsigned char)(quad[1] << 4 | quad[2] >> 2);
+    out[2] = (unsigned char)(quad[2] << 6 | quad[3]);
+    return 3 - pad;
+}
+
+/* A key's text a byte at a time, decoding base64 */
+typedef struct {
+    oyl_str       s;
+    bool          b64;
+    size_t        at;
+    unsigned char buf[3];
+    int           n, i;
+} text_bytes;
+
+static int next_byte(text_bytes *t) {
+    if (!t->b64) return t->at < t->s.len ? (unsigned char)t->s.data[t->at++] : -1;
+    if (t->i == t->n) {
+        t->n = oyl_base64_next(t->s, &t->at, t->buf);
+        t->i = 0;
+        if (t->n == 0) return -1;
+    }
+    return t->buf[t->i++];
+}
+
+/* As oyl_bytes_cmp orders bytes: the first that differ, else the shorter */
+int oyl_key_text_cmp(const oyl_value *x, const oyl_value *y) {
+    text_bytes a = { .s = x->as.s, .b64 = x->kind == OYL_VALUE_BASE64 };
+    text_bytes b = { .s = y->as.s, .b64 = y->kind == OYL_VALUE_BASE64 };
+    for (;;) {
+        int p = next_byte(&a), q = next_byte(&b);
+        if (p != q) return p < q ? -1 : 1;
+        if (p < 0) return 0;
+    }
+}
+
+void oyl_hash_base64(oyl_hasher *h, oyl_str b64) {
+    unsigned char buf[3];
+    size_t at = 0;
+    int n;
+    while ((n = oyl_base64_next(b64, &at, buf)) > 0) oyl_hash_bytes(h, buf, (size_t)n);
+}
+
+/* go-yaml v2 resolves these tags (resolvableTag); any other's scalar it
+ * hands a program as its text, but for !!binary's, which it decodes */
+bool oyl_goyaml2_key(oyl_key *k, const oyl_schema *schema, oyl_str tag, oyl_str text) {
+    if (!tag.len || str_eq(tag, OYL_TAG_STR) || str_eq(tag, OYL_TAG_BOOL) || str_eq(tag, OYL_TAG_INT) ||
+        str_eq(tag, OYL_TAG_FLOAT) || str_eq(tag, OYL_TAG_NULL))
+        return false;
+    oyl_value_kind kind = OYL_VALUE_STR;   /* a timestamp's text, too */
+    if (str_eq(tag, OYL_TAG_BINARY)) {
+        if (!oyl_base64_check(text)) return false;
+        kind = OYL_VALUE_BASE64;
+    }
+    *k = (oyl_key){ schema->default_quoted_tag, { .kind = kind, .as = { .s = text } } };
+    return true;
 }
 
 int oyl_schema_rule_value(const oyl_schema *schema, int rule, oyl_str text, oyl_value *out) {

@@ -68,6 +68,9 @@ pub enum FixKind {
     /// A quoted scalar's or flow collection's line not indented past its
     /// block, indented.
     Indent,
+    /// NEL, LS or PS: a line break to PyYAML and go-yaml v2 (libyaml), a
+    /// character to YAML 1.2. Reported, and the scalar holding one left.
+    Break,
 }
 
 /// A change [`upgrade`] made, or a difference it found and left.
@@ -138,6 +141,7 @@ pub fn upgrade(input: &str, options: &Upgrade<'_>) -> Result<(String, Vec<Fix>),
                 sys::OYL_FIX_CHOMP => FixKind::Chomp,
                 sys::OYL_FIX_MERGE => FixKind::Merge,
                 sys::OYL_FIX_INDENT => FixKind::Indent,
+                sys::OYL_FIX_BREAK => FixKind::Break,
                 _ => FixKind::Scalar,
             },
             mark: Mark::from(f.mark),

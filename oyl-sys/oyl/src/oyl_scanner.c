@@ -41,6 +41,8 @@ struct oyl_scanner {
     const char *buf;
     size_t      len;
     size_t      begin;  /* where the text starts: 3 past a UTF-8 BOM, else 0 */
+    size_t      bad;    /* the next thing the text can't hold, oyl_find_unprintable's:
+                         * at len if there is none, past len until stream start */
 
     /* cursor */
     size_t      pos;
@@ -347,14 +349,37 @@ static bool tab_after_indicator(const oyl_scanner *s, size_t at) {
     return tab;
 }
 
+/* Only blanks, line breaks and comments between offsets `from` and `to`,
+ * `to` starting its token? Read back from `to`, a line at a time: a line
+ * before `to`'s may hold blanks and a comment, nothing else. The walk
+ * stops at the first other character, so the text it reads holds no
+ * token, and the next ':' can't read it again. */
+static bool only_space_between(const oyl_scanner *s, size_t from, size_t to) {
+    const char *b = s->buf;
+    size_t j = to;
+    for (;;) {
+        while (j > from && (b[j - 1] == ' ' || b[j - 1] == '\t')) j--;
+        if (j == from) return true;
+        if (b[j - 1] != '\n' && b[j - 1] != '\r') return false;
+        j -= b[j - 1] == '\n' && j - 1 > from && b[j - 2] == '\r' ? 2 : 1;
+        /* the line before: blanks, then a comment or its end */
+        size_t ls = j;
+        while (ls > from && b[ls - 1] != '\n' && b[ls - 1] != '\r') ls--;
+        size_t k = ls;
+        while (k < j && (b[k] == ' ' || b[k] == '\t')) k++;
+        if (k < j && b[k] != '#') return false;
+        j = ls;
+    }
+}
+
 /* Classify a ':' value indicator at the current position. */
 enum { COLON_IMPLICIT, COLON_EXPLICIT, COLON_BAD_KEY };
 
 /* An implicit key (one not introduced by '?') must lie on a single line:
  * if a node directly precedes the ':' on its line, it must also start on
  * that line. In a flow sequence the ':' must also be on the key's line
- * ("[ key\n : value ]" is invalid). Flow mappings are exempt (their keys
- * may span lines). */
+ * ("[ key\n : value ]" is invalid, and so is "[ key # c\n : value ]").
+ * Flow mappings are exempt (their keys may span lines). */
 ALWAYS_INLINE int classify_colon(oyl_scanner *s) {
     if (s->flows_len == 0) {
         /* block context: an explicit value (or empty key) ':' starts its
@@ -370,17 +395,12 @@ ALWAYS_INLINE int classify_colon(oyl_scanner *s) {
         return COLON_EXPLICIT;
     }
     if (s->node_end > s->pos || s->node_line >= s->line) return COLON_IMPLICIT;
-    bool in_seq = false;
     if (s->flows_len > 0) {
         if (s->flows[s->flows_len - 1].is_map) return COLON_IMPLICIT;
-        in_seq = true;
+        return only_space_between(s, s->node_end, s->pos) ? COLON_BAD_KEY : COLON_IMPLICIT;
     }
     size_t j = s->pos;
-    while (j > s->node_end) {
-        char c = s->buf[j - 1];
-        if (c == ' ' || c == '\t' || (in_seq && (c == '\n' || c == '\r'))) j--;
-        else break;
-    }
+    while (j > s->node_end && (s->buf[j - 1] == ' ' || s->buf[j - 1] == '\t')) j--;
     return j == s->node_end ? COLON_BAD_KEY : COLON_IMPLICIT;
 }
 
@@ -669,10 +689,13 @@ ALWAYS_INLINE oyl_status scan_plain_scalar(oyl_scanner *s, oyl_token *tok) {
                 END_AT_BREAK();
                 break;
             }
-            /* : followed by whitespace always ends (it introduces a mapping value) */
+            /* : followed by whitespace always ends (it introduces a mapping
+             * value), and in flow by a flow indicator: "{a\n\n:}" is
+             * {"a": null}, not {"a\n": null} */
             if (nc == ':') {
                 uint8_t after = PEEK_AT(s, 1);
-                if (oyl_is_blank_or_break(after) || after == 0) {
+                if (oyl_is_blank_or_break(after) || after == 0 ||
+                    (s->flow_level > 0 && oyl_is_flow(after))) {
                     END_AT_BREAK();
                     break;
                 }
@@ -1053,6 +1076,21 @@ NOINLINE oyl_status scan_double_quoted_slow(oyl_scanner *s, oyl_token *tok, oyl_
     return OYL_OK;
 }
 
+/* Does a tag end here? A blank, a line break or the end follows it, unless
+ * its node is empty: then a flow entry's closing indicator or a key's ':'
+ * can come at once (outside a flow collection the parser refuses the
+ * indicator). In !<x>a and !x[a] nothing separates the tag from its node,
+ * which YAML's productions don't allow. */
+static bool tag_ended(const oyl_scanner *s) {
+    if (AT_END(s) || oyl_is_blank_or_break(PEEK(s))) return true;
+    uint8_t c = PEEK(s);
+    if (c == ',' || c == ']' || c == '}') return true;
+    if (c != ':') return false;
+    uint8_t next = PEEK_AT(s, 1);
+    return s->pos + 1 >= s->len || oyl_is_blank_or_break(next) ||
+           (s->flow_level > 0 && oyl_is_flow(next));
+}
+
 static oyl_status scan_tag(oyl_scanner *s, oyl_token *tok) {
     oyl_mark start = mark(s);
     const char *tag_start = BUF_AT(s);
@@ -1072,6 +1110,7 @@ static oyl_status scan_tag(oyl_scanner *s, oyl_token *tok) {
         if (PEEK(s) != '>' || s->pos == uri_start)
             SCAN_ERROR(s, "invalid verbatim tag");
         advance(s, 1);
+        if (!tag_ended(s)) SCAN_ERROR(s, "tag must be separated from its node by whitespace");
         size_t len = BUF_AT(s) - tag_start;
         s->last_token_col = (ptrdiff_t)start.col - 1;
         note_props(s, start, s->pos);
@@ -1085,6 +1124,7 @@ static oyl_status scan_tag(oyl_scanner *s, oyl_token *tok) {
         if (PEEK(s) < 0x20 || PEEK(s) == 0x7F) SCAN_ERROR(s, "control character in tag");
         advance(s, 1);
     }
+    if (!tag_ended(s)) SCAN_ERROR(s, "tag must be separated from its node by whitespace");
 
     size_t len = BUF_AT(s) - tag_start;
     s->last_token_col = (ptrdiff_t)start.col - 1;
@@ -1508,6 +1548,7 @@ oyl_scanner *oyl_scanner_new(const char *input, size_t len, oyl_arena *a) {
         .indicator_end        = SIZE_MAX,
         .props_end            = SIZE_MAX,
         .ahead_from           = SIZE_MAX,
+        .bad                  = SIZE_MAX,
         .arena = a,
     };
 
@@ -1551,7 +1592,49 @@ oyl_status oyl_scan_next(oyl_scanner *s, const oyl_token **tok) {
     return st;
 }
 
-oyl_status oyl_scan_token(oyl_scanner *s, oyl_token *tok) {
+/* The mark of a byte the cursor has gone past: for an error, so counted
+ * from the start */
+static oyl_mark mark_at(const oyl_scanner *s, size_t at) {
+    oyl_mark m = {at, 1, 1};
+    for (size_t i = s->begin; i < at; i++) {
+        if (s->buf[i] == '\n' || (s->buf[i] == '\r' && s->buf[i + 1] != '\n')) {
+            m.line++;
+            m.col = 1;
+        } else {
+            m.col++;
+        }
+    }
+    return m;
+}
+
+/* A quoted scalar started at `from` and the cursor, where it ended or
+ * failed, is past s->bad. Quotes may hold any character but C0 ("to ensure
+ * JSON compatibility", YAML 1.2 5.1), but not malformed UTF-8, so s->bad
+ * moves on past what they may hold. Each search starts where the last
+ * ended: however many there are, the text is looked at once. */
+NOINLINE void pass_quoted(oyl_scanner *s, size_t from) {
+    while (s->bad >= from && s->bad < s->pos) {
+        size_t n = oyl_utf8_len(s->buf, s->len, s->bad);
+        if (n == 0) return;
+        size_t next = s->bad + n;
+        s->bad = next + oyl_find_unprintable(s->buf + next, s->len - next);
+    }
+}
+
+/* The cursor is past s->bad, with `st` from the token that took it there.
+ * This is the error, unless that token failed before reaching it: the
+ * first in the stream stands. */
+NOINLINE oyl_status past_bad(oyl_scanner *s, oyl_status st) {
+    if (st != OYL_OK && (st != OYL_ERR_SCAN || s->error_mark.offset <= s->bad)) return st;
+    snprintf(s->error_msg, sizeof(s->error_msg), "%s",
+             oyl_utf8_len(s->buf, s->len, s->bad) ? "character not allowed outside quotes"
+                                                  : "invalid UTF-8");
+    s->error_mark = mark_at(s, s->bad);
+    return OYL_ERR_SCAN;
+}
+
+/* Inlined into oyl_scan_token, its one caller */
+ALWAYS_INLINE oyl_status scan_token(oyl_scanner *s, oyl_token *tok) {
     /* drain pending tokens first */
     if (s->pending_count > 0) {
         *tok = s->pending[0];
@@ -1563,6 +1646,7 @@ oyl_status oyl_scan_token(oyl_scanner *s, oyl_token *tok) {
     /* stream start */
     if (!s->stream_started) {
         s->stream_started = true;
+        s->bad = oyl_find_unprintable(s->buf, s->len);
         tok_simple(tok, OYL_TOK_STREAM_START, mark(s), mark(s));
         return OYL_OK;
     }
@@ -1596,6 +1680,15 @@ oyl_status oyl_scan_token(oyl_scanner *s, oyl_token *tok) {
 
     oyl_mark start = mark(s);
     uint8_t c = PEEK(s);
+
+    /* A block entry starts its own line, so nothing but a value indicator
+     * can follow a multi-line quoted scalar or flow collection on its last
+     * line, even at the column of an entry (a ':' with text after it starts
+     * a plain scalar) */
+    if (s->last_was_quoted && s->flow_level == 0 && s->node_line != s->line &&
+        only_blanks_between(s, s->node_end, s->pos) &&
+        !(c == ':' && (s->pos + 1 >= s->len || oyl_is_blank_or_break(PEEK_AT(s, 1)))))
+        SCAN_ERROR(s, "unexpected content after a multi-line value");
 
     /* most tokens start with a byte none of the checks below take (a
      * letter or digit): those are plain scalars */
@@ -1815,16 +1908,21 @@ oyl_status oyl_scan_token(oyl_scanner *s, oyl_token *tok) {
     case '&': case '*':
         s->last_was_quoted = false;
         return scan_anchor_or_alias(s, tok);
-    case '\'':
+    case '\'': case '"': {
         s->last_was_quoted = false;
-        return scan_single_quoted(s, tok);
-    case '"':
-        s->last_was_quoted = false;
-        return scan_double_quoted(s, tok);
+        size_t from = s->pos;
+        oyl_status st = c == '"' ? scan_double_quoted(s, tok) : scan_single_quoted(s, tok);
+        if (s->pos > s->bad) pass_quoted(s, from);
+        return st;
+    }
     case '|': case '>':
         s->last_was_quoted = false;
         if (s->flow_level == 0) return scan_block_scalar(s, tok, start, c);
-        goto plain;
+        /* read as text, "{a: |\n  text\n}" would hide a block scalar that
+         * can't be here. '@', '`' and '%', which YAML 1.2 forbids here too,
+         * are read as text on purpose: they can't be mistaken for anything
+         * (README, "deliberate leniencies") */
+        SCAN_ERROR(s, "a block scalar cannot be inside a flow collection");
     }
 
     /* reset quoted-key tracker — the : check above already consumed it */
@@ -1833,6 +1931,11 @@ oyl_status oyl_scan_token(oyl_scanner *s, oyl_token *tok) {
 plain:
     /* plain scalar — the common case, SIMD-accelerated */
     return scan_plain_scalar(s, tok);
+}
+
+oyl_status oyl_scan_token(oyl_scanner *s, oyl_token *tok) {
+    oyl_status st = scan_token(s, tok);
+    return s->pos > s->bad ? past_bad(s, st) : st;
 }
 
 /* ── Flow fast path (oyl_internal.h) ───────────────────────── */
@@ -1857,8 +1960,9 @@ static inline bool ff_plain(uint8_t c) {
  * blanks. */
 HOT_ALIGNED int oyl_scan_flow_fast(const oyl_scanner *s, const oyl_token *open, oyl_event *out, int cap,
                        oyl_flow_fast *ff) {
-    /* a '?' entry awaiting its ':' changes what ',' and a close do */
-    if (s->explicit_key || s->flows_len == 0 || cap < 2) return -1;
+    /* a '?' entry awaiting its ':' changes what ',' and a close do; and
+     * only tokens are checked against s->bad */
+    if (s->explicit_key || s->flows_len == 0 || cap < 2 || s->bad < s->len) return -1;
     const char *b = s->buf;
     size_t len = s->len;
     size_t line = open->start.line;
@@ -2094,7 +2198,7 @@ int oyl_scan_block_fast(oyl_scanner *s, oyl_block_fast_mode mode, const oyl_toke
                         ptrdiff_t indent, oyl_event *out, int cap, oyl_mark *colon, bool *full) {
     *full = false;
     if (s->pending_count > 0 || s->flow_level > 0 || !s->stream_started || s->indent != indent ||
-        indent < 0 || cap < (mode == OYL_BF_VALUE ? 1 : 2))
+        indent < 0 || cap < (mode == OYL_BF_VALUE ? 1 : 2) || s->bad < s->len)
         return 0;
     const char *b = s->buf;
     size_t len = s->len;
